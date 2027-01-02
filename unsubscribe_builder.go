@@ -47,4 +47,5 @@ func (o *UnsubscribeOperation) GetLogParams() map[string]interface{} {
 func (b *unsubscribeBuilder) Execute() {
 	b.pubnub.loggerManager.LogUserInput(PNLogLevelDebug, PNUnsubscribeOperation, b.operation.GetLogParams(), true)
 	b.pubnub.subscriptionManager.adaptUnsubscribe(b.operation)
+	b.pubnub.subscriptionManager.discardQueueIfUnsubscribed()
 }

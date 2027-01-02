@@ -135,32 +135,62 @@ func TestSubscriptionManagerDestroyConcurrent(t *testing.T) {
 // `go test -race`: the worker now selects on a snapshot taken under the mutex,
 // so Destroy can tear the manager down concurrently without a race or panic.
 func TestSubscriptionManagerDestroyRacesWithSubscribeWorker(t *testing.T) {
+	m := newSubscribedManager()
+	workerDone := runSubscribeWorker(m)
+	// Let the worker create its exit channel and block in select.
+	time.Sleep(100 * time.Millisecond)
+
+	assert.NotPanics(t, func() { m.Destroy() })
+
+	requireWorkerExits(t, workerDone)
+}
+
+// TestDisconnectEndsSubscribeWorker checks that the worker does not wait for the next one to end it.
+func TestDisconnectEndsSubscribeWorker(t *testing.T) {
+	m := newSubscribedManager()
+	workerDone := runSubscribeWorker(m)
+	time.Sleep(100 * time.Millisecond) // until the worker waits for messages
+
+	m.Disconnect()
+
+	requireWorkerExits(t, workerDone)
+}
+
+// TestSubscribeWorkerStartedAfterDestroyExits covers a worker that Destroy comes too early for, such
+// as when the app subscribes at the same time.
+func TestSubscribeWorkerStartedAfterDestroyExits(t *testing.T) {
+	m := newSubscribedManager()
+	m.Destroy()
+
+	requireWorkerExits(t, runSubscribeWorker(m))
+}
+
+// newSubscribedManager returns the manager of a client that counts as subscribed and has sent nothing.
+func newSubscribedManager() *SubscriptionManager {
 	cfg := NewConfigWithUserId(UserId(GenerateUUID()))
 	cfg.SubscribeKey = "sub"
 	cfg.SuppressLeaveEvents = true
 
-	pn := NewPubNub(cfg)
-	m := pn.subscriptionManager
-
-	// Populate state so the worker enters its select loop instead of breaking
-	// immediately on an empty channel list.
+	m := NewPubNub(cfg).subscriptionManager
 	m.stateManager.adaptSubscribeOperation(&SubscribeOperation{Channels: []string{"ch"}})
+	return m
+}
 
+func runSubscribeWorker(m *SubscriptionManager) <-chan struct{} {
 	workerDone := make(chan struct{})
 	go func() {
 		subscribeMessageWorker(m)
 		close(workerDone)
 	}()
+	return workerDone
+}
 
-	// Let the worker create and snapshot its exit channel and block in select.
-	time.Sleep(100 * time.Millisecond)
-
-	assert.NotPanics(t, func() { m.Destroy() })
-
+func requireWorkerExits(t *testing.T, workerDone <-chan struct{}) {
+	t.Helper()
 	select {
 	case <-workerDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("subscribeMessageWorker did not exit after Destroy")
+		t.Fatal("subscribeMessageWorker did not exit")
 	}
 }
 

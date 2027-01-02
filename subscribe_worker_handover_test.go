@@ -17,13 +17,14 @@ import (
 
 const firstMessageTimetoken = 17000000000000000
 
-// messageServer delivers what is published to every subscribe request. It answers a request without
-// a timetoken at once, and holds the others until there is a message that is newer.
+type publishedMessage struct{ channel, text string }
+
+// messageServer answers a subscribe request without a timetoken at once, and holds the others until
+// there is a newer message on their channel.
 type messageServer struct {
 	mu           sync.Mutex
-	published    []string
+	published    []publishedMessage
 	changed      chan struct{} // closed when a message is published
-	held         atomic.Int32  // how many subscribe requests wait for a message
 	timeStatuses chan int      // each request for the time waits for the status of its answer
 }
 
@@ -42,20 +43,23 @@ func (s *messageServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *messageServer) subscribe(w http.ResponseWriter, r *http.Request) {
+	channel := strings.Split(r.URL.Path, "/")[4]
 	timetoken, _ := strconv.Atoi(r.URL.Query().Get("tt"))
-	if timetoken == 0 {
-		published, _ := s.state()
-		writeMessages(w, nil, len(published))
-		return
-	}
-
-	s.held.Add(1)
-	defer s.held.Add(-1)
-	seen := timetoken - firstMessageTimetoken
 	for {
 		published, changed := s.state()
-		if len(published) > seen {
-			writeMessages(w, published[seen:], len(published))
+		messages := []map[string]string{}
+		if timetoken != 0 {
+			for _, message := range published[timetoken-firstMessageTimetoken:] {
+				if message.channel == channel {
+					messages = append(messages, map[string]string{"c": channel, "d": message.text})
+				}
+			}
+		}
+		if timetoken == 0 || len(messages) > 0 {
+			json.NewEncoder(w).Encode(map[string]any{
+				"t": map[string]any{"t": strconv.Itoa(firstMessageTimetoken + len(published)), "r": 1},
+				"m": messages,
+			})
 			return
 		}
 		select {
@@ -66,30 +70,20 @@ func (s *messageServer) subscribe(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *messageServer) state() (published []string, changed <-chan struct{}) {
+func (s *messageServer) state() (published []publishedMessage, changed <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.published, s.changed
 }
 
-func (s *messageServer) publish(messages ...string) {
+func (s *messageServer) publish(channel string, texts ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.published = append(s.published, messages...)
+	for _, text := range texts {
+		s.published = append(s.published, publishedMessage{channel, text})
+	}
 	close(s.changed)
 	s.changed = make(chan struct{})
-}
-
-// writeMessages answers a subscribe request with the timetoken that follows the first seen messages.
-func writeMessages(w http.ResponseWriter, messages []string, seen int) {
-	list := []map[string]string{}
-	for _, message := range messages {
-		list = append(list, map[string]string{"c": "channel", "d": message})
-	}
-	json.NewEncoder(w).Encode(map[string]any{
-		"t": map[string]any{"t": strconv.Itoa(firstMessageTimetoken + seen), "r": 1},
-		"m": list,
-	})
 }
 
 // workerClient is a client of a messageServer that notes the messages it delivers to the app.
@@ -97,7 +91,7 @@ type workerClient struct {
 	*PubNub
 	server    *messageServer
 	delivered chan string
-	gaveUp    atomic.Bool // whether its reconnection attempts are used up
+	gaveUp    atomic.Bool // whether it has disconnected after its last reconnection attempt
 }
 
 // newWorkerClient returns a client that gives up after one reconnection attempt, if it has a policy.
@@ -119,6 +113,13 @@ func newWorkerClient(t *testing.T, policy ReconnectionPolicy) *workerClient {
 	cfg.MaximumReconnectionRetries = 1
 	c := &workerClient{PubNub: NewPubNub(cfg), server: server, delivered: make(chan string, 1000)}
 
+	reconnection := c.subscriptionManager.reconnectionManager
+	giveUp := reconnection.OnMaxReconnectionExhaustion
+	reconnection.HandleOnMaxReconnectionExhaustion(func() {
+		giveUp()
+		c.gaveUp.Store(true)
+	})
+
 	listener := NewListener()
 	c.AddListener(listener)
 	done := make(chan struct{})
@@ -126,10 +127,7 @@ func newWorkerClient(t *testing.T, policy ReconnectionPolicy) *workerClient {
 	go func() {
 		for {
 			select {
-			case status := <-listener.Status:
-				if status.Category == PNReconnectionAttemptsExhausted {
-					c.gaveUp.Store(true)
-				}
+			case <-listener.Status:
 			case message := <-listener.Message:
 				c.delivered <- message.Message.(string)
 			case <-done:
@@ -140,36 +138,47 @@ func newWorkerClient(t *testing.T, policy ReconnectionPolicy) *workerClient {
 	return c
 }
 
-func (c *workerClient) subscribe() {
-	c.Subscribe().Channels([]string{"channel"}).Execute()
+func (c *workerClient) subscribe(channel string) {
+	c.Subscribe().Channels([]string{channel}).Execute()
 }
 
-// waitFor returns whether the client delivers this message within the limit. It skips others.
-func (c *workerClient) waitFor(text string, limit time.Duration) bool {
-	end := time.After(limit)
+func (c *workerClient) next(t *testing.T) string {
+	t.Helper()
+	select {
+	case message := <-c.delivered:
+		return message
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the client delivers no more messages")
+		return ""
+	}
+}
+
+// publishUntil publishes this message on the channel, again and again, until the client delivers one
+// that is wanted. What is published before the client has connected does not reach it.
+func (c *workerClient) publishUntil(t *testing.T, channel, text string, wanted func(string) bool) {
+	t.Helper()
+	again := time.NewTicker(5 * time.Millisecond)
+	defer again.Stop()
+	deadline := time.After(5 * time.Second)
+	c.server.publish(channel, text)
 	for {
 		select {
 		case message := <-c.delivered:
-			if message == text {
-				return true
+			if wanted(message) {
+				return
 			}
-		case <-end:
-			return false
+		case <-again.C:
+			c.server.publish(channel, text)
+		case <-deadline:
+			require.FailNow(t, "the client delivers no messages", "waited for %q", text)
 		}
 	}
 }
 
-// requireDelivers publishes this message until the client delivers it: a message that is published
-// before the client has connected does not reach it.
+// requireDelivers waits until the client delivers this message, and skips others.
 func (c *workerClient) requireDelivers(t *testing.T, text string) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		c.server.publish(text)
-		if c.waitFor(text, 5*time.Millisecond) {
-			return
-		}
-	}
-	require.FailNow(t, "the client delivers no messages", "waited for %q", text)
+	c.publishUntil(t, "channel", text, func(message string) bool { return message == text })
 }
 
 func (c *workerClient) requireDestroyEnds(t *testing.T) {
@@ -186,38 +195,46 @@ func (c *workerClient) requireDestroyEnds(t *testing.T) {
 	}
 }
 
-// unsubscribeDuringDelivery subscribes and unsubscribes again on the first of many messages that
-// arrive together. Mostly the client still handles the others then, and its message worker sees that
-// nothing is subscribed any more and ends by itself.
-func (c *workerClient) unsubscribeDuringDelivery(t *testing.T, name string) {
+// receiveFirstOf subscribes, has many messages arrive together, and returns the others as soon as the
+// client has delivered one. Mostly it still handles them then.
+func (c *workerClient) receiveFirstOf(t *testing.T, name string) map[string]bool {
 	t.Helper()
-	c.subscribe()
-	require.Eventually(t, func() bool { return c.server.held.Load() > 0 }, 5*time.Second, time.Millisecond,
-		"no subscribe request waits for messages")
-	batch := make([]string, 50)
+	c.subscribe("channel")
+	c.requireDelivers(t, "before "+name)
+	batch := make([]string, 200)
+	others := map[string]bool{}
 	for i := range batch {
 		batch[i] = fmt.Sprintf("%s, message %d", name, i)
+		others[batch[i]] = true
 	}
-	c.server.publish(batch...)
-	require.True(t, c.waitFor(batch[0], 5*time.Second), "%s does not arrive", name)
+	c.server.publish("channel", batch...)
+	for len(others) == len(batch) {
+		delete(others, c.next(t))
+	}
+	return others
+}
+
+// unsubscribeDuringDelivery unsubscribes on the first of many messages that arrive together. Mostly
+// the message worker then sees that nothing is subscribed any more, and ends by itself.
+func (c *workerClient) unsubscribeDuringDelivery(t *testing.T, name string) {
+	t.Helper()
+	c.receiveFirstOf(t, name)
 	c.Unsubscribe().Channels([]string{"channel"}).Execute()
 }
 
-// useUpReconnectionAttempts has the only attempt fail, and waits until the client has given up.
+// useUpReconnectionAttempts has the only attempt fail, and waits until the client has disconnected.
 func (c *workerClient) useUpReconnectionAttempts(t *testing.T) {
 	t.Helper()
 	c.server.timeStatuses <- http.StatusInternalServerError
-	require.Eventually(t, func() bool { return c.gaveUp.Load() }, 5*time.Second, time.Millisecond,
-		"the client did not give up")
-	time.Sleep(50 * time.Millisecond) // until it has also disconnected, which it does not report
+	require.Eventually(t, c.gaveUp.Load, 5*time.Second, time.Millisecond, "the client did not give up")
 }
 
 func TestSubscribeAfterTheLastReconnectionAttemptDeliversMessages(t *testing.T) {
 	c := newWorkerClient(t, PNLinearPolicy)
-	c.subscribe()
+	c.subscribe("channel")
 	c.useUpReconnectionAttempts(t)
 
-	c.subscribe()
+	c.subscribe("channel")
 
 	c.requireDelivers(t, "after")
 	c.requireDestroyEnds(t)
@@ -229,7 +246,7 @@ func TestSubscribeAfterTheLastReconnectionAttemptWithoutSubscriptionsDeliversMes
 		c.unsubscribeDuringDelivery(t, "batch")
 		c.useUpReconnectionAttempts(t)
 
-		c.subscribe()
+		c.subscribe("channel")
 
 		c.requireDelivers(t, "after")
 		c.requireDestroyEnds(t)
@@ -241,7 +258,7 @@ func TestSubscribeAfterUnsubscribingDuringDeliveryDeliversMessages(t *testing.T)
 	for round := range 20 {
 		c.unsubscribeDuringDelivery(t, fmt.Sprintf("batch %d", round))
 
-		c.subscribe()
+		c.subscribe("channel")
 
 		c.requireDelivers(t, fmt.Sprintf("after batch %d", round))
 		c.UnsubscribeAll()
@@ -253,14 +270,63 @@ func TestSubscribeDirectlyAfterUnsubscribeAllDeliversMessages(t *testing.T) {
 	c := newWorkerClient(t, PNNonePolicy)
 	for round := range 20 {
 		for range 20 {
-			c.subscribe()
+			c.subscribe("channel")
 			c.UnsubscribeAll()
 		}
 
-		c.subscribe()
+		c.subscribe("channel")
 
 		c.requireDelivers(t, fmt.Sprintf("after round %d", round))
 		c.UnsubscribeAll()
 	}
 	c.requireDestroyEnds(t)
+}
+
+func TestSubscribeToAnotherChannelDeliversNothingFromBefore(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		unsubscribe func(*workerClient)
+	}{
+		{"Unsubscribe", func(c *workerClient) { c.Unsubscribe().Channels([]string{"channel"}).Execute() }},
+		{"UnsubscribeAll", func(c *workerClient) { c.UnsubscribeAll() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 20 {
+				c := newWorkerClient(t, PNNonePolicy)
+				c.receiveFirstOf(t, "batch")
+				tc.unsubscribe(c)
+				time.Sleep(20 * time.Millisecond) // until what was on its way to the listener has arrived
+				for len(c.delivered) > 0 {
+					<-c.delivered
+				}
+
+				c.subscribe("another")
+
+				var first string
+				c.publishUntil(t, "another", "after", func(message string) bool {
+					first = message
+					return true
+				})
+				require.Equal(t, "after", first)
+				c.requireDestroyEnds(t)
+			}
+		})
+	}
+}
+
+// The client goes on from the timetoken behind the messages that it has received already, so they do
+// not come again.
+func TestSubscribeAfterTheClientDisconnectedDuringDeliveryDeliversTheRest(t *testing.T) {
+	for range 20 {
+		c := newWorkerClient(t, PNNonePolicy)
+		missing := c.receiveFirstOf(t, "batch")
+		c.subscriptionManager.Disconnect()
+
+		c.subscribe("channel")
+
+		for len(missing) > 0 {
+			delete(missing, c.next(t))
+		}
+		c.requireDestroyEnds(t)
+	}
 }

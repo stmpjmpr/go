@@ -43,7 +43,7 @@ type SubscriptionManager struct {
 	pubnub              *PubNub
 	reconnectionManager *ReconnectionManager
 	transport           http.RoundTripper
-	messages            chan subscribeMessage
+	messages            chan queuedMessage
 	ctx                 Context
 	subscribeCancel     func()
 	heartbeatCancel     func()
@@ -56,6 +56,10 @@ type SubscriptionManager struct {
 	storedTimetoken int64
 
 	region int8
+
+	// Goes up when the app has unsubscribed from everything. Messages that were
+	// requested before that are not delivered any more.
+	queueGeneration int
 
 	subscriptionStateAnnounced   bool
 	heartbeatStopCalled          bool
@@ -108,7 +112,7 @@ func newSubscriptionManager(pubnub *PubNub, ctx Context) *SubscriptionManager {
 	manager.storedTimetoken = -1
 	manager.subscriptionStateAnnounced = false
 	manager.ctx, manager.subscribeCancel = contextWithCancel(backgroundContext)
-	manager.messages = make(chan subscribeMessage, 1000)
+	manager.messages = make(chan queuedMessage, 1000)
 	manager.reconnectionManager = newReconnectionManager(pubnub)
 	manager.channelsOpen = true
 	manager.Unlock()
@@ -316,6 +320,7 @@ func (m *SubscriptionManager) startSubscribeLoop() {
 		ctx := m.ctx
 		tr := m.region
 		queryParam := m.queryParam
+		generation := m.queueGeneration
 		m.Unlock()
 
 		opts := newSubscribeOpts(m.pubnub, ctx)
@@ -446,7 +451,7 @@ func (m *SubscriptionManager) startSubscribeLoop() {
 				m.listenerManager.announceStatus(pnStatus)
 			}
 			for _, message := range envelope.Messages {
-				m.messages <- message
+				m.messages <- queuedMessage{message, generation}
 			}
 		}
 
@@ -503,6 +508,12 @@ type subscribeMessage struct {
 	PublishMetaData publishMetadata `json:"p"`
 }
 
+// queuedMessage is a message that waits for the message worker, with the queueGeneration of its request.
+type queuedMessage struct {
+	message    subscribeMessage
+	generation int
+}
+
 type presenceEnvelope struct {
 	Action    string
 	UUID      string
@@ -555,6 +566,15 @@ func subscribeMessageWorker(m *SubscriptionManager) {
 	exitCh := make(chan bool)
 	m.replaceMessageWorker(exitCh)
 
+	// Checked after the exit channel is in place: Destroy clears channelsOpen before it closes that
+	// channel, so a worker that starts too late for the one sees the other.
+	m.RLock()
+	destroyed := !m.channelsOpen
+	m.RUnlock()
+	if destroyed {
+		return
+	}
+
 SubscribeMessageWorkerLabel:
 	for {
 		combinedChannels := m.stateManager.prepareChannelList(true)
@@ -568,9 +588,15 @@ SubscribeMessageWorkerLabel:
 		case <-exitCh:
 			m.pubnub.loggerManager.LogSimple(PNLogLevelTrace, "subscribeMessageWorker: exit signal received", false)
 			break SubscribeMessageWorkerLabel
-		case message := <-m.messages:
+		case queued := <-m.messages:
+			m.RLock()
+			outdated := queued.generation != m.queueGeneration
+			m.RUnlock()
+			if outdated {
+				continue
+			}
 			m.pubnub.loggerManager.LogSimple(PNLogLevelTrace, "subscribeMessageWorker: processing message", false)
-			safeProcessSubscribePayload(m, message)
+			safeProcessSubscribePayload(m, queued.message)
 		}
 	}
 	m.pubnub.loggerManager.LogSimple(PNLogLevelTrace, "subscribeMessageWorker: exited", false)
@@ -1644,6 +1670,18 @@ func (m *SubscriptionManager) unsubscribeAll() {
 		Channels:      m.stateManager.prepareChannelList(true),
 		ChannelGroups: m.stateManager.prepareGroupList(true),
 	})
+}
+
+// discardQueueIfUnsubscribed is for when the app has unsubscribed. If nothing is subscribed any more,
+// messages that were requested until now are not delivered, also not after a later subscribe. When the
+// client unsubscribes by itself they stay, because the next subscribe goes on from behind them.
+func (m *SubscriptionManager) discardQueueIfUnsubscribed() {
+	if len(m.stateManager.prepareChannelList(true)) > 0 || len(m.stateManager.prepareGroupList(true)) > 0 {
+		return
+	}
+	m.Lock()
+	m.queueGeneration++
+	m.Unlock()
 }
 
 func (m *SubscriptionManager) log(message string) {

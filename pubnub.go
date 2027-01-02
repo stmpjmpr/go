@@ -628,6 +628,7 @@ func (pn *PubNub) GetSubscribedGroups() []string {
 // UnsubscribeAll Unsubscribe from all channels and all channel groups.
 func (pn *PubNub) UnsubscribeAll() {
 	pn.subscriptionManager.unsubscribeAll()
+	pn.subscriptionManager.discardQueueIfUnsubscribed()
 }
 
 // ListPushProvisions Request for all channels on which push notification has been enabled using specified pushToken.
