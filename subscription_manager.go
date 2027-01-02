@@ -182,16 +182,7 @@ func (m *SubscriptionManager) Destroy() {
 			cancel()
 		}
 
-		// exitSubscriptionManager is lazily created and recreated by
-		// subscribeMessageWorker under exitSubscriptionManagerMutex, so its close
-		// must hold that mutex. Nil it out to prevent a late worker from sending
-		// on a closed channel.
-		m.exitSubscriptionManagerMutex.Lock()
-		if m.exitSubscriptionManager != nil {
-			close(m.exitSubscriptionManager)
-			m.exitSubscriptionManager = nil
-		}
-		m.exitSubscriptionManagerMutex.Unlock()
+		m.replaceMessageWorker(nil)
 
 		if m.listenerManager.exitListener != nil {
 			close(m.listenerManager.exitListener)
@@ -324,6 +315,7 @@ func (m *SubscriptionManager) startSubscribeLoop() {
 		tt := m.timetoken
 		ctx := m.ctx
 		tr := m.region
+		queryParam := m.queryParam
 		m.Unlock()
 
 		opts := newSubscribeOpts(m.pubnub, ctx)
@@ -333,7 +325,7 @@ func (m *SubscriptionManager) startSubscribeLoop() {
 		opts.Region = strconv.Itoa(int(tr))
 		opts.Heartbeat = m.pubnub.Config.PresenceTimeout
 		opts.FilterExpression = m.pubnub.Config.FilterExpression
-		opts.QueryParam = m.queryParam
+		opts.QueryParam = queryParam
 
 		if s := m.stateManager.createStatePayload(); len(s) > 0 {
 			opts.State = s
@@ -529,6 +521,20 @@ type originationMetadata struct {
 	Region    int   `json:"r"`
 }
 
+// replaceMessageWorker tells the current message worker to exit and keeps exitCh as the exit channel
+// of the next one, or nil when there is none. The current worker may have exited by itself already,
+// so its channel is closed: a send would wait for it forever.
+func (m *SubscriptionManager) replaceMessageWorker(exitCh chan bool) {
+	m.exitSubscriptionManagerMutex.Lock()
+	defer m.exitSubscriptionManagerMutex.Unlock()
+
+	if m.exitSubscriptionManager != nil {
+		close(m.exitSubscriptionManager)
+		m.pubnub.loggerManager.LogSimple(PNLogLevelTrace, "subscribeMessageWorker: signaled old worker to exit", false)
+	}
+	m.exitSubscriptionManager = exitCh
+}
+
 func subscribeMessageWorker(m *SubscriptionManager) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -546,17 +552,8 @@ func subscribeMessageWorker(m *SubscriptionManager) {
 	m.pubnub.loggerManager.LogSimple(PNLogLevelTrace, "subscribeMessageWorker: started", false)
 
 	m.Unlock()
-	m.exitSubscriptionManagerMutex.Lock()
-	if m.exitSubscriptionManager != nil {
-		m.exitSubscriptionManager <- true
-		m.pubnub.loggerManager.LogSimple(PNLogLevelTrace, "subscribeMessageWorker: signaled old worker to exit", false)
-	}
-	m.exitSubscriptionManager = make(chan bool)
-	// Snapshot the channel under the mutex; the select loop below reads this
-	// local instead of the shared field so it never races with Destroy niling
-	// the field. Close on the underlying channel still unblocks this receive.
-	exitCh := m.exitSubscriptionManager
-	m.exitSubscriptionManagerMutex.Unlock()
+	exitCh := make(chan bool)
+	m.replaceMessageWorker(exitCh)
 
 SubscribeMessageWorkerLabel:
 	for {
@@ -1612,13 +1609,7 @@ func (m *SubscriptionManager) reconnect() {
 func (m *SubscriptionManager) Disconnect() {
 	m.pubnub.loggerManager.LogSimple(PNLogLevelInfo, "Disconnecting subscription manager", false)
 
-	// Signal the worker to exit under the mutex so this read/send never races
-	// with Destroy closing and niling the field.
-	m.exitSubscriptionManagerMutex.Lock()
-	if m.exitSubscriptionManager != nil {
-		m.exitSubscriptionManager <- true
-	}
-	m.exitSubscriptionManagerMutex.Unlock()
+	m.replaceMessageWorker(nil)
 	m.reconnectionManager.stopHeartbeatTimer()
 
 	m.pubnub.heartbeatManager.stopHeartbeat(false, false)
