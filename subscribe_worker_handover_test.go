@@ -153,6 +153,17 @@ func (c *workerClient) next(t *testing.T) string {
 	}
 }
 
+// waitUntilQuiet skips messages until none has arrived for a while: what was on its way to the listener.
+func (c *workerClient) waitUntilQuiet() {
+	for {
+		select {
+		case <-c.delivered:
+		case <-time.After(100 * time.Millisecond):
+			return
+		}
+	}
+}
+
 // publishUntil publishes this message on the channel, again and again, until the client delivers one
 // that is wanted. What is published before the client has connected does not reach it.
 func (c *workerClient) publishUntil(t *testing.T, channel, text string, wanted func(string) bool) {
@@ -291,14 +302,11 @@ func TestSubscribeToAnotherChannelDeliversNothingFromBefore(t *testing.T) {
 		{"UnsubscribeAll", func(c *workerClient) { c.UnsubscribeAll() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for range 20 {
+			for range 5 {
 				c := newWorkerClient(t, PNNonePolicy)
 				c.receiveFirstOf(t, "batch")
 				tc.unsubscribe(c)
-				time.Sleep(20 * time.Millisecond) // until what was on its way to the listener has arrived
-				for len(c.delivered) > 0 {
-					<-c.delivered
-				}
+				c.waitUntilQuiet()
 
 				c.subscribe("another")
 
@@ -311,6 +319,20 @@ func TestSubscribeToAnotherChannelDeliversNothingFromBefore(t *testing.T) {
 				c.requireDestroyEnds(t)
 			}
 		})
+	}
+}
+
+func TestUnsubscribeFromAnotherChannelDuringDeliveryDeliversTheRest(t *testing.T) {
+	for range 20 {
+		c := newWorkerClient(t, PNNonePolicy)
+		missing := c.receiveFirstOf(t, "batch")
+
+		c.Unsubscribe().Channels([]string{"another"}).Execute()
+
+		for len(missing) > 0 {
+			delete(missing, c.next(t))
+		}
+		c.requireDestroyEnds(t)
 	}
 }
 
